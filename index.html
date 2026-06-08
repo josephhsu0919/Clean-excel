@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Excel資料清理工具</title>
+  <link rel="manifest" href="manifest.json">
+  <meta name="theme-color" content="#8B1A1A">
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Noto Sans TC", "Microsoft JhengHei", Arial, sans-serif; margin:0; background:#f7f7f7; color:#222; }
+    header { background:#8B1A1A; color:white; padding:18px 16px; text-align:center; }
+    header h1 { margin:0; font-size:22px; }
+    header p { margin:8px 0 0; font-size:14px; opacity:.95; }
+    main { max-width:1000px; margin:0 auto; padding:16px; }
+    .card { background:white; border-radius:14px; box-shadow:0 2px 10px rgba(0,0,0,.08); padding:16px; margin-bottom:16px; }
+    h2 { color:#8B1A1A; font-size:18px; margin:0 0 12px; }
+    .btn { background:#8B1A1A; color:white; border:none; border-radius:8px; padding:11px 14px; font-size:15px; cursor:pointer; margin:6px 4px 6px 0; }
+    .btn.secondary { background:#555; }
+    .btn:disabled { background:#aaa; cursor:not-allowed; }
+    input[type=file] { width:100%; padding:12px; border:1px dashed #aaa; border-radius:10px; background:#fafafa; box-sizing:border-box; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(160px, 1fr)); gap:10px; }
+    .metric { background:#fafafa; border-left:5px solid #8B1A1A; border-radius:8px; padding:12px; }
+    .metric .num { font-size:24px; font-weight:bold; color:#8B1A1A; }
+    .metric .label { font-size:13px; color:#555; margin-top:4px; }
+    .table-wrap { overflow-x:auto; border:1px solid #ddd; border-radius:10px; max-height:360px; }
+    table { border-collapse:collapse; width:100%; min-width:900px; font-size:13px; }
+    th, td { border-bottom:1px solid #eee; padding:8px; text-align:left; white-space:nowrap; }
+    th { background:#f1eeee; position:sticky; top:0; z-index:1; }
+    tr.bad { background:#fff1f1; }
+    .note { font-size:13px; color:#555; line-height:1.6; }
+    .tag { display:inline-block; background:#f2e6e6; color:#8B1A1A; border-radius:999px; padding:4px 9px; font-size:12px; margin:2px; }
+    footer { text-align:center; color:#777; font-size:12px; padding:20px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>AI Excel資料清理工具</h1>
+    <p>上傳製造業報工Excel，系統自動清理、標示異常、產生清理報告</p>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>1.上傳Excel檔案</h2>
+      <input type="file" id="fileInput" accept=".xlsx,.xls,.csv" />
+      <button class="btn" onclick="handleFile()">開始清理資料</button>
+      <button class="btn secondary" onclick="resetAll()">重新開始</button>
+      <p class="note">建議欄位：工單號碼、產品名稱、機台、班別、開工時間、完工時間、換模時間(分鐘)、生產數量、不良數量、操作員、客戶、停機原因、異常描述。</p>
+    </section>
+
+    <section class="card" id="reportCard" style="display:none;">
+      <h2>2.清理報告</h2>
+      <div class="grid">
+        <div class="metric"><div class="num" id="totalRows">0</div><div class="label">總資料筆數</div></div>
+        <div class="metric"><div class="num" id="cleanRows">0</div><div class="label">無重大異常筆數</div></div>
+        <div class="metric"><div class="num" id="badRows">0</div><div class="label">異常筆數</div></div>
+        <div class="metric"><div class="num" id="qualityScore">0</div><div class="label">資料品質分數</div></div>
+      </div>
+      <div id="issueSummary" style="margin-top:12px;"></div>
+      <button class="btn" id="downloadClean" onclick="downloadCleaned()" disabled>下載清理後Excel</button>
+      <button class="btn secondary" id="downloadReport" onclick="downloadReportOnly()" disabled>下載異常報告</button>
+    </section>
+
+    <section class="card" id="previewCard" style="display:none;">
+      <h2>3.清理後資料預覽</h2>
+      <div class="table-wrap" id="cleanPreview"></div>
+    </section>
+
+    <section class="card" id="anomalyCard" style="display:none;">
+      <h2>4.異常資料清單</h2>
+      <p class="note">紅色列代表仍需人工確認，AI與規則式清理不能完全取代現場主管判斷。</p>
+      <div class="table-wrap" id="anomalyPreview"></div>
+    </section>
+  </main>
+
+  <footer>適用教學展示：生產報工、排程、品檢、倉庫與ERP匯出資料清理</footer>
+
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <script>
+    let originalData = [];
+    let cleanedData = [];
+    let anomalyData = [];
+    let summaryData = [];
+
+    const machineMap = {"C3":"C3","c3":"C3","C-3":"C3","3號機":"C3","押出C3":"C3","C4":"C4","c4":"C4","C-4":"C4","4號機":"C4","押出C4":"C4","C2":"C2","c2":"C2","C-2":"C2","C5":"C5","C6":"C6","A1":"A1","A4":"A4"};
+    const shiftMap = {"早班":"早班","Day":"早班","白班":"早班","A":"早班","日班":"早班","晚班":"晚班","Night":"晚班","B":"晚班","夜班":"晚班"};
+    const customerMap = {"台塑":"台塑","台塑企業":"台塑","Formosa":"台塑","FORMOSA":"台塑","台灣塑膠":"台塑","長春":"長春","奇美":"奇美"};
+
+    function cleanText(v) {
+      if (v === undefined || v === null) return "";
+      return String(v).replace(/\u3000/g, " ").trim();
+    }
+
+    function normalizeMachine(v) {
+      const raw = cleanText(v);
+      return machineMap[raw] || raw;
+    }
+
+    function normalizeShift(v) {
+      const raw = cleanText(v);
+      return shiftMap[raw] || raw;
+    }
+
+    function normalizeCustomer(v) {
+      const raw = cleanText(v);
+      return customerMap[raw] || raw;
+    }
+
+    function parseNumber(v) {
+      let raw = cleanText(v);
+      if (raw === "" || raw === "-" || raw.toUpperCase() === "N/A") return null;
+      raw = raw.replace(/,/g, "").replace(/PCS/ig, "").replace(/約/g, "").trim();
+      raw = raw.replace(/[０-９]/g, d => String.fromCharCode(d.charCodeAt(0) - 65248));
+      if (raw.includes("O") || raw.includes("o")) return null;
+      const n = Number(raw);
+      return isNaN(n) ? null : n;
+    }
+
+    function parseChineseNumber(v) {
+      const raw = cleanText(v);
+      const map = {"零":0,"一":1,"二":2,"三":3,"四":4,"五":5,"六":6,"七":7,"八":8,"九":9,"十":10};
+      if (raw in map) return map[raw];
+      if (raw === "四十五") return 45;
+      return parseNumber(raw);
+    }
+
+    function parseSetup(v) {
+      const raw = cleanText(v);
+      if (raw === "") return null;
+      if (raw.toLowerCase().includes("hr")) {
+        const n = Number(raw.replace(/hr/ig, "").trim());
+        return isNaN(n) ? null : Math.round(n * 60);
+      }
+      if (/^\d{1,2}:\d{2}$/.test(raw)) {
+        const parts = raw.split(":").map(Number);
+        return parts[0] * 60 + parts[1];
+      }
+      if (raw.includes("分鐘")) return parseChineseNumber(raw.replace("分鐘",""));
+      return parseChineseNumber(raw);
+    }
+
+    function parseDate(v) {
+      const raw = cleanText(v);
+      if (raw === "") return null;
+      if (/^1\d{6}$/.test(raw)) {
+        const y = Number(raw.slice(0,3)) + 1911;
+        const m = Number(raw.slice(3,5));
+        const d = Number(raw.slice(5,7));
+        const date = new Date(y, m - 1, d);
+        return isNaN(date.getTime()) ? null : date;
+      }
+      let fixed = raw.replace(/\./g, "/").replace(/-/g, "/");
+      let date = new Date(fixed);
+      if (!isNaN(date.getTime())) return date;
+      return null;
+    }
+
+    function formatDate(date) {
+      if (!date) return "";
+      const y = date.getFullYear();
+      const m = String(date.getMonth()+1).padStart(2,"0");
+      const d = String(date.getDate()).padStart(2,"0");
+      const hh = String(date.getHours()).padStart(2,"0");
+      const mm = String(date.getMinutes()).padStart(2,"0");
+      return `${y}-${m}-${d} ${hh}:${mm}`;
+    }
+
+    function handleFile() {
+      const file = document.getElementById("fileInput").files[0];
+      if (!file) {
+        alert("請先選擇Excel或CSV檔案");
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = function(e) {
+        const data = new Uint8Array(e.target.result);
+        const workbook = XLSX.read(data, {type:"array"});
+        const sheet = workbook.Sheets[workbook.SheetNames[0]];
+        originalData = XLSX.utils.sheet_to_json(sheet, {defval:""});
+        processData();
+      };
+      reader.readAsArrayBuffer(file);
+    }
+
+    function processData() {
+      cleanedData = [];
+      anomalyData = [];
+      const issueCounter = {};
+
+      originalData.forEach((row, idx) => {
+        const issues = [];
+        const startDate = parseDate(row["開工時間"]);
+        const endDate = parseDate(row["完工時間"]);
+        const machine = normalizeMachine(row["機台"]);
+        const shift = normalizeShift(row["班別"]);
+        const customer = normalizeCustomer(row["客戶"]);
+        const qty = parseNumber(row["生產數量"]);
+        const defect = parseChineseNumber(row["不良數量"]);
+        const setup = parseSetup(row["換模時間(分鐘)"] ?? row["換模時間"]);
+
+        if (!startDate) issues.push("開工時間無法辨識");
+        if (!endDate) issues.push("完工時間無法辨識");
+        if (startDate && endDate && endDate < startDate) issues.push("完工時間早於開工時間");
+        if (!machine || !(machine in {"C2":1,"C3":1,"C4":1,"C5":1,"C6":1,"A1":1,"A4":1})) issues.push("機台代碼異常");
+        if (!shift || !(shift in {"早班":1,"晚班":1})) issues.push("班別異常");
+        if (qty === null) issues.push("生產數量無法轉為數字");
+        if (defect === null) issues.push("不良數量無法轉為數字");
+        if (qty !== null && defect !== null && defect > qty) issues.push("不良數量大於生產數量");
+        if (setup === null) issues.push("換模時間無法辨識");
+        if (!cleanText(row["操作員"])) issues.push("操作員缺漏");
+        if (!cleanText(row["產品名稱"])) issues.push("產品名稱缺漏");
+
+        issues.forEach(i => issueCounter[i] = (issueCounter[i] || 0) + 1);
+
+        const cleanRow = {
+          "資料列號": idx + 2,
+          "工單號碼": cleanText(row["工單號碼"]),
+          "產品編號": cleanText(row["產品編號"]),
+          "產品名稱": cleanText(row["產品名稱"]),
+          "機台_清理後": machine,
+          "班別_清理後": shift,
+          "開工時間_清理後": formatDate(startDate),
+          "完工時間_清理後": formatDate(endDate),
+          "換模時間分鐘_清理後": setup,
+          "生產數量_清理後": qty,
+          "不良數量_清理後": defect,
+          "操作員_清理後": cleanText(row["操作員"]).replace(/\s+/g, ""),
+          "原料批號_清理後": cleanText(row["原料批號"]).toUpperCase().replace("LOT-","LOT"),
+          "客戶_清理後": customer,
+          "停機原因": cleanText(row["停機原因"]),
+          "異常描述": cleanText(row["異常描述"]),
+          "備註": cleanText(row["備註"]),
+          "是否異常": issues.length > 0 ? "是" : "否",
+          "異常原因": issues.join("；")
+        };
+
+        cleanedData.push(cleanRow);
+
+        if (issues.length > 0) {
+          anomalyData.push({
+            "資料列號": idx + 2,
+            "工單號碼": cleanRow["工單號碼"],
+            "機台原始值": cleanText(row["機台"]),
+            "班別原始值": cleanText(row["班別"]),
+            "生產數量原始值": cleanText(row["生產數量"]),
+            "不良數量原始值": cleanText(row["不良數量"]),
+            "換模時間原始值": cleanText(row["換模時間(分鐘)"] ?? row["換模時間"]),
+            "異常原因": issues.join("；")
+          });
+        }
+      });
+
+      summaryData = Object.entries(issueCounter).map(([k,v]) => ({"異常類型": k, "筆數": v}));
+      updateReport(issueCounter);
+      renderTables();
+    }
+
+    function updateReport(issueCounter) {
+      const total = cleanedData.length;
+      const bad = anomalyData.length;
+      const clean = total - bad;
+      const score = total === 0 ? 0 : Math.round((clean / total) * 100);
+      document.getElementById("totalRows").textContent = total;
+      document.getElementById("cleanRows").textContent = clean;
+      document.getElementById("badRows").textContent = bad;
+      document.getElementById("qualityScore").textContent = score;
+      const issueHtml = Object.entries(issueCounter).sort((a,b) => b[1]-a[1]).map(([k,v]) => `<span class="tag">${k}：${v}筆</span>`).join("");
+      document.getElementById("issueSummary").innerHTML = issueHtml || "<span class='tag'>未發現重大異常</span>";
+      document.getElementById("reportCard").style.display = "";
+      document.getElementById("previewCard").style.display = "";
+      document.getElementById("anomalyCard").style.display = "";
+      document.getElementById("downloadClean").disabled = false;
+      document.getElementById("downloadReport").disabled = false;
+    }
+
+    function renderTable(data, targetId, limit=30) {
+      if (!data || data.length === 0) {
+        document.getElementById(targetId).innerHTML = "<p class='note'>沒有資料</p>";
+        return;
+      }
+      const cols = Object.keys(data[0]);
+      let html = "<table><thead><tr>" + cols.map(c=>`<th>${c}</th>`).join("") + "</tr></thead><tbody>";
+      data.slice(0, limit).forEach(row => {
+        html += `<tr class="${row["是否異常"] === "是" ? "bad" : ""}">`;
+        cols.forEach(c => html += `<td>${row[c] ?? ""}</td>`);
+        html += "</tr>";
+      });
+      html += "</tbody></table>";
+      document.getElementById(targetId).innerHTML = html;
+    }
+
+    function renderTables() {
+      renderTable(cleanedData, "cleanPreview", 50);
+      renderTable(anomalyData, "anomalyPreview", 50);
+    }
+
+    function downloadCleaned() {
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(cleanedData), "clean_data");
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(anomalyData), "anomaly_report");
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summaryData), "summary");
+      XLSX.writeFile(wb, "cleaned_production_report.xlsx");
+    }
+
+    function downloadReportOnly() {
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(anomalyData), "anomaly_report");
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summaryData), "summary");
+      XLSX.writeFile(wb, "data_quality_report.xlsx");
+    }
+
+    function resetAll() {
+      originalData = [];
+      cleanedData = [];
+      anomalyData = [];
+      summaryData = [];
+      document.getElementById("fileInput").value = "";
+      document.getElementById("reportCard").style.display = "none";
+      document.getElementById("previewCard").style.display = "none";
+      document.getElementById("anomalyCard").style.display = "none";
+      document.getElementById("cleanPreview").innerHTML = "";
+      document.getElementById("anomalyPreview").innerHTML = "";
+    }
+
+    if ("serviceWorker" in navigator) {
+      window.addEventListener("load", () => {
+        navigator.serviceWorker.register("service-worker.js").catch(() => {});
+      });
+    }
+  </script>
+</body>
+</html>
